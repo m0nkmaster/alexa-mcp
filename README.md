@@ -14,7 +14,7 @@ MCP server for Alexa/Echo devices and smart home control via the unofficial Alex
 
 - 🎙️ **Voice & Media Control** - TTS, announcements, playback control
 - 💡 **Smart Home** - Control lights, plugs, and devices by name, pattern, or room group
-- ✅ **State Verification** - Every control command returns live device state (power, brightness, colour temp)
+- ✅ **State Verification** - Read live power, brightness, colour temperature, and reachability after control
 - 🔍 **Device Status** - Query current state of any device by name without issuing a command
 - 🏠 **Group Membership** - List all devices in a room group for post-action verification
 - 🤖 **Routines** - List and run routines by name, partial name, or automation ID
@@ -102,8 +102,8 @@ alexa-mcp media play|pause|next -d Office       # Media control
 **Tips:**
 - `announce` always broadcasts to **all** Echo devices. For one device, use `speak --text … --device …`
 - Use `switch-group` for "all lights in [room]" (e.g., `Kitchen`). Unresolved/stale members are skipped by default (`--include-unresolved` to try raw IDs)
-- Use `switch-room` for pattern matching — tries all-words first, falls back to any-word
-- Use `switch` for single devices; matching is exact → startsWith → contains (ambiguous matches return suggestions)
+- Use `switch-room` for pattern matching — uses exact room membership for lights, then requires all words for free-text matching. Weaker matches return suggestions without sending commands
+- Use `switch` for single devices; matching is exact → startsWith → contains (ambiguous matches return suggestions with endpoint IDs for appliances)
 - Group/pattern/batch results include `success` and `partial` flags; partial failures exit with code `2`
 - Use `--dry-run` on `switch-group`, `switch-room`, and `batch-control` to preview targets
 - Use `status` to verify device state without issuing a command
@@ -114,6 +114,8 @@ alexa-mcp media play|pause|next -d Office       # Media control
 
 ### MCP Server Setup
 
+Run `alexa-mcp serve` to start the stdio server. Discovery metadata is reused for 30 seconds. Device and room status tools always request current state.
+
 ### Claude Desktop
 
 Edit `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS):
@@ -123,7 +125,7 @@ Edit `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS):
   "mcpServers": {
     "alexa": {
       "command": "npx",
-      "args": ["alexa-mcp"]
+      "args": ["alexa-mcp", "serve"]
     }
   }
 }
@@ -138,7 +140,7 @@ Edit `~/.cursor/mcp.json` or `.vscode/mcp.json`:
   "mcpServers": {
     "alexa": {
       "command": "npx",
-      "args": ["alexa-mcp"]
+      "args": ["alexa-mcp", "serve"]
     }
   }
 }
@@ -153,7 +155,7 @@ Pass token directly (no config file needed):
   "mcpServers": {
     "alexa": {
       "command": "npx",
-      "args": ["alexa-mcp"],
+      "args": ["alexa-mcp", "serve"],
       "env": {
         "ALEXA_REFRESH_TOKEN": "Atnr|...",
         "ALEXA_DOMAIN": "amazon.co.uk"
@@ -190,12 +192,13 @@ If installed locally, use the full path:
 - `alexa_list_appliances` - List smart home devices; optional `type` filter (light/switch/plug/sensor/camera)
 - `alexa_device_status` - Get live state of a device by name (power, brightness, colour temp, reachability)
 - `alexa_list_device_groups` - List room groups with member counts
+- `alexa_group_status` - Read all resolved room members in one live batch. Set `lightsOnly: true` to filter. Missing readings return `status: "unknown"` and stale IDs appear in `unresolved`.
 - `alexa_group_members` - List group members as `{group, members, unresolved}` (stale endpoint IDs separated)
-- `alexa_control_by_group` - Control lights in a room group; skips unresolved members; returns `success`/`partial`
-- `alexa_control_by_pattern` - Control devices by name pattern (fuzzy fallback: any-word match if all-word fails)
+- `alexa_control_by_group` - Control lights in a room group. Set `dryRun: true` to list planned targets and unresolved members
+- `alexa_control_by_pattern` - Control devices in an exact room or by an all-word name pattern. Set `dryRun: true` to preview targets
 - `alexa_switch_by_name` - Control single device by name (exact → startsWith → contains; ambiguous → suggestions)
 - `alexa_control_appliance` - Direct control by entity/endpoint ID
-- `alexa_batch_control_appliances` - Batch control with same action; returns per-device results with `success`/`partial`
+- `alexa_batch_control_appliances` - Batch control with the same action and per-device acknowledgements
 - `alexa_batch_control_appliances_custom` - Batch control with per-device actions; returns per-device results
 - `alexa_get_brightness_by_name` - Get device brightness and power state
 - `alexa_set_brightness_by_name` - Set device brightness

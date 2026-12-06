@@ -1,9 +1,10 @@
 import { getConfig, type Domain } from "./config.js";
 import { authenticate, type AlexaCredentials } from "./auth.js";
-import { fetch } from "undici";
+import { fetch, type RequestInit, type Response } from "undici";
 import {
   AmbiguousMatchError,
   controlResultFlags,
+  matchByName,
   resolveUniqueMatch,
 } from "./match.js";
 
@@ -27,7 +28,7 @@ export interface Appliance {
   friendlyName: string;
   friendlyDescription?: string;
   applianceTypes?: string[];
-  isReachable: boolean;
+  isReachable?: boolean;
   /** Amazon customer ID of the account that owns this device (for profile matching) */
   deviceOwnerCustomerId?: string;
   /** Alexa interface capabilities (e.g., Alexa.BrightnessController, Alexa.ColorTemperatureController) */
@@ -89,8 +90,47 @@ export interface ClientOptions {
   domain?: Domain;
 }
 
+interface EndpointState {
+  status: "unknown" | "observed";
+  brightness?: number;
+  colorTemperatureInKelvin?: number;
+  powerState?: string;
+  isReachable?: boolean;
+}
+interface StateResponse {
+  errors?: unknown[];
+  data?: {
+    endpoint?: {
+      id?: string;
+      features?: Array<{
+        properties?: Array<{
+          brightnessStateValue?: number;
+          colorTemperatureInKelvinStateValue?: number;
+          powerStateValue?: string;
+          reachabilityStatusValue?: string;
+        }>;
+      }>;
+    };
+  };
+}
+
+type ControlAction = "turnOn" | "turnOff" | "setBrightness" | "setColorTemperature";
+interface ControlRequest {
+  entityId: string;
+  action: ControlAction;
+  brightness?: number;
+  colorTemperatureInKelvin?: number;
+}
+interface ControlResult {
+  entityId: string;
+  success: boolean;
+  error?: string;
+}
+
 export class AlexaClient {
-  private creds: AlexaCredentials | null = null;
+  private auth?: Promise<AlexaCredentials>;
+  private discovery?: Promise<Appliance[]>;
+  private inventory?: { appliances: Appliance[]; expires: number };
   private readonly refreshToken: string;
   private readonly domain: Domain;
 
@@ -99,13 +139,24 @@ export class AlexaClient {
     this.domain = options.domain ?? "amazon.co.uk";
   }
 
-  private async ensureAuth(): Promise<AlexaCredentials> {
-    if (this.creds) return this.creds;
-    this.creds = await authenticate({
-      refreshToken: this.refreshToken,
-      domain: this.domain,
+  private async authenticatedFetch(url: string, init: RequestInit, retryRead: boolean): Promise<Response> {
+    const auth = this.auth ??= authenticate({
+      refreshToken: this.refreshToken, domain: this.domain,
+    }).catch((error) => {
+      this.auth = undefined;
+      throw error;
     });
-    return this.creds;
+    const { cookies, csrf } = await auth;
+    const response = await fetch(url, {
+      ...init, headers: { ...init.headers, Cookie: cookies, csrf },
+    });
+    if (response.status === 401 || response.status === 403) {
+      if (this.auth === auth) this.auth = undefined;
+      await response.text();
+      if (retryRead) return this.authenticatedFetch(url, init, false);
+      throw new Error(`Alexa authorization rejected (HTTP ${response.status})`);
+    }
+    return response;
   }
 
   /** Low-level app API request (eu-api / na-api). */
@@ -116,13 +167,11 @@ export class AlexaClient {
     throwOnError: boolean;
     errorPrefix?: string;
     extraHeaders?: Record<string, string>;
+    readOnly?: boolean;
   }): Promise<T> {
     const config = getConfig(this.domain);
-    const creds = await this.ensureAuth();
     const fullUrl = `${config.appApiBase.replace(/\/$/, "")}${opts.url.startsWith("/") ? opts.url : "/" + opts.url}`;
     const headers: Record<string, string> = {
-      Cookie: creds.cookies,
-      csrf: creds.csrf,
       "Content-Type": "application/json",
       Accept: "application/json",
       ...opts.extraHeaders,
@@ -134,7 +183,7 @@ export class AlexaClient {
     if (opts.body !== undefined && opts.method !== "GET") {
       init.body = JSON.stringify(opts.body);
     }
-    const res = await fetch(fullUrl, init as import("undici").RequestInit);
+    const res = await this.authenticatedFetch(fullUrl, init, opts.readOnly ?? opts.method === "GET");
     const text = await res.text();
     if (process.env.ALEXA_DEBUG) {
       const bodyPreview = text.slice(0, 500);
@@ -240,11 +289,7 @@ export class AlexaClient {
     if (endpointIds.length === 0) return capabilitiesMap;
 
     try {
-      const batch = endpointIds.map((endpointId) => ({
-        operationName: "EndpointFeaturesQuery",
-        variables: { endpointId },
-        query: AlexaClient.ENDPOINT_FEATURES_QUERY,
-      }));
+      const batch = endpointIds.map(AlexaClient.stateQuery);
 
       const results = await this.postGraphqlBatch(batch);
 
@@ -269,174 +314,43 @@ export class AlexaClient {
    * POST /nexus/v1/graphql (eu-api) — power/brightness control. Uses endpointId (amzn1.alexa.endpoint.*).
    * Uses setEndpointFeatures mutation (matches Alexa mobile app); updatePowerFeatureForEndpoints can fail silently.
    */
-  private async graphqlControl(
-    endpointId: string,
-    action: "turnOn" | "turnOff" | "setBrightness" | "setColorTemperature",
-    brightness?: number,
-    colorTemperatureInKelvin?: number
-  ): Promise<void> {
-    if (action === "setBrightness") {
-      if (brightness === undefined) throw new Error("brightness required for setBrightness");
-      const result = (await this.postGraphql({
-        operationName: "setBrightness",
-        variables: {
-          endpointId,
-          value: brightness,
-        },
-        query: `mutation setBrightness($endpointId: String, $value: Int) {
-  setEndpointFeatures(
-    setEndpointFeaturesInput: {featureControlRequests: [{endpointId: $endpointId, featureName: brightness, featureOperationName: setBrightness, payload: {brightness: $value}}]}
-  ) {
-    featureControlResponses {
-      code
-      endpointId
-      featureOperationName
-      __typename
-    }
-    errors {
-      code
-      message
-      featureOperationName
-      __typename
-    }
-    __typename
-  }
-}`,
-      })) as { data?: { setEndpointFeatures?: { errors?: Array<{ code: string; message: string }> } }; errors?: Array<{ message: string }> };
-      this.throwOnGraphqlErrors(result);
-      return;
-    }
-    if (action === "setColorTemperature") {
-      if (colorTemperatureInKelvin === undefined) throw new Error("colorTemperatureInKelvin required for setColorTemperature");
-      const result = (await this.postGraphql({
-        operationName: "setColorTemperature",
-        variables: {
-          endpointId,
-          colorTemperatureInKelvin,
-        },
-        query: `mutation setColorTemperature($endpointId: String!, $colorTemperatureInKelvin: Int!) {
-  setEndpointFeatures(setEndpointFeaturesInput: {
-    featureControlRequests: [{
-      endpointId: $endpointId,
-      featureName: colorTemperature,
-      featureOperationName: setColorTemperature,
-      payload: { colorTemperatureInKelvin: $colorTemperatureInKelvin }
-    }]
-  }) {
-    featureControlResponses { 
-      code 
-      endpointId 
-      featureOperationName 
-      __typename 
-    }
-    errors { 
-      code 
-      message 
-      featureOperationName 
-      __typename 
-    }
-    __typename
-  }
-}`,
-      })) as { data?: { setEndpointFeatures?: { errors?: Array<{ code: string; message: string }> } }; errors?: Array<{ message: string }> };
-      this.throwOnGraphqlErrors(result);
-      return;
-    }
-    const featureOp = action === "turnOn" ? "turnOn" : "turnOff";
-    const result = (await this.postGraphql({
-      operationName: "setPower",
-      variables: {
-        endpointId,
-        featureOperationName: featureOp,
-      },
-      query:
-        "mutation setPower($endpointId: String, $featureOperationName: FeatureOperationName!) { setEndpointFeatures(setEndpointFeaturesInput: {featureControlRequests: [{endpointId: $endpointId, featureName: power, featureOperationName: $featureOperationName}]}) { featureControlResponses { code endpointId featureOperationName __typename } errors { code message featureOperationName __typename } __typename } }",
-    })) as {
-      data?: {
-        setEndpointFeatures?: {
-          featureControlResponses?: Array<{ code: string; endpointId: string }>;
-          errors?: Array<{ code: string; message: string }>;
-        };
-      };
-      errors?: Array<{ message: string }>;
-    };
-    const gqlErrors = result?.errors;
-    const mutationErrors = result?.data?.setEndpointFeatures?.errors;
-    const responses = result?.data?.setEndpointFeatures?.featureControlResponses;
-    if (gqlErrors?.length) {
-      throw new Error(`GraphQL error: ${gqlErrors.map(e => e.message).join("; ")}`);
-    }
-    if (mutationErrors?.length) {
-      throw new Error(`Control error: ${mutationErrors.map(e => `${e.code}: ${e.message}`).join("; ")}`);
-    }
-    if (responses?.length && responses.some(r => r.code !== "SUCCESS")) {
-      const failed = responses.filter(r => r.code !== "SUCCESS");
-      throw new Error(`Control failed: ${failed.map(r => `${r.endpointId}: ${r.code}`).join("; ")}`);
-    }
-  }
-
-  /**
-   * Batch POST /nexus/v1/graphql — control multiple endpoints at once.
-   * Uses setEndpointFeatures mutation with multiple featureControlRequests.
-   * Much faster than individual requests for many devices.
-   * Returns featureControlResponses array with per-endpoint {endpointId, code} so callers can
-   * report per-device success/failure.
-   */
-  private async graphqlBatchControl(
-    requests: Array<{
-      endpointId: string;
-      action: "turnOn" | "turnOff" | "setBrightness" | "setColorTemperature";
-      brightness?: number;
-      colorTemperatureInKelvin?: number;
-    }>
-  ): Promise<Array<{ endpointId: string; code: string }>> {
-    if (requests.length === 0) return [];
-
-    // Build inline GraphQL array syntax like the working single mutations
-    const requestsGraphQL = requests.map((req) => {
-      if (req.action === "turnOn" || req.action === "turnOff") {
-        return `{endpointId: "${req.endpointId}", featureName: power, featureOperationName: ${req.action}}`;
-      } else if (req.action === "setBrightness") {
-        if (req.brightness === undefined) throw new Error("brightness required for setBrightness");
-        return `{endpointId: "${req.endpointId}", featureName: brightness, featureOperationName: setBrightness, payload: {brightness: ${req.brightness}}}`;
-      } else if (req.action === "setColorTemperature") {
-        if (req.colorTemperatureInKelvin === undefined) throw new Error("colorTemperatureInKelvin required for setColorTemperature");
-        return `{endpointId: "${req.endpointId}", featureName: colorTemperature, featureOperationName: setColorTemperature, payload: {colorTemperatureInKelvin: ${req.colorTemperatureInKelvin}}}`;
-      } else {
-        throw new Error(`Unsupported action: ${req.action}`);
+  private async graphqlBatchControl(requests: ControlRequest[]): Promise<ControlResult[]> {
+    const featureControlRequests = requests.map(({ entityId: endpointId, action: featureOperationName, brightness, colorTemperatureInKelvin }) => {
+      if (featureOperationName === "setBrightness") {
+        if (brightness === undefined) throw new Error("brightness required for setBrightness");
+        return { endpointId, featureOperationName, featureName: "brightness", payload: { brightness } };
       }
-    }).join(', ');
-
-    const result = (await this.postGraphql({
+      if (featureOperationName === "setColorTemperature") {
+        if (colorTemperatureInKelvin === undefined) throw new Error("colorTemperatureInKelvin required for setColorTemperature");
+        return { endpointId, featureOperationName, featureName: "colorTemperature", payload: { colorTemperatureInKelvin } };
+      }
+      return { endpointId, featureOperationName, featureName: "power" };
+    });
+    const result = await this.postGraphql({
       operationName: "batchSetEndpointFeatures",
-      variables: {},
-      query: `mutation batchSetEndpointFeatures {
-  setEndpointFeatures(setEndpointFeaturesInput: {
-    featureControlRequests: [${requestsGraphQL}]
-  }) {
-    featureControlResponses { 
-      code 
-      endpointId 
-      featureOperationName 
-      __typename 
-    }
-    errors { 
-      code 
-      message 
-      featureOperationName 
-      __typename 
-    }
-    __typename
-  }
-}`,
-    })) as {
-      data?: {
-        setEndpointFeatures?: {
-          featureControlResponses?: Array<{ code: string; endpointId: string; featureOperationName: string }>;
-        };
-      };
+      variables: { input: { featureControlRequests } },
+      query: `mutation batchSetEndpointFeatures($input: SetEndpointFeaturesInput!) {
+        setEndpointFeatures(setEndpointFeaturesInput: $input) {
+          featureControlResponses { endpointId featureOperationName code }
+          errors { code message featureOperationName }
+        }
+      }`,
+    }) as {
+      errors?: { message: string }[];
+      data?: { setEndpointFeatures?: {
+        errors?: { message: string }[];
+        featureControlResponses?: { endpointId: string; featureOperationName: string; code: string }[];
+      } };
     };
-    return result?.data?.setEndpointFeatures?.featureControlResponses ?? [];
+    const mutation = result?.data?.setEndpointFeatures;
+    const errors = [...(result?.errors ?? []), ...(mutation?.errors ?? [])].map(e => e.message).join(", ");
+    const responses = [...mutation?.featureControlResponses ?? []];
+    return requests.map(({ entityId, action }) => {
+      const i = responses.findIndex(r => r.endpointId === entityId && r.featureOperationName === action);
+      const code = i < 0 ? undefined : responses.splice(i, 1)[0].code;
+      return code === "SUCCESS" ? { entityId, success: true }
+        : { entityId, success: false, error: code || errors || "No acknowledgement for operation" };
+    });
   }
 
   /** POST to nexus/v1/graphql with app-like headers (matches Alexa mobile app). */
@@ -447,6 +361,7 @@ export class AlexaClient {
       body,
       throwOnError: true,
       errorPrefix: "GraphQL ",
+      readOnly: body.operationName === "EndpointFeaturesQuery",
       extraHeaders: this.graphqlHeaders(),
     });
   }
@@ -462,29 +377,10 @@ export class AlexaClient {
       body: bodies,
       throwOnError: true,
       errorPrefix: "GraphQL batch ",
+      readOnly: true,
       extraHeaders: this.graphqlHeaders(),
     });
     return Array.isArray(result) ? result : [];
-  }
-
-  /** Throw if a GraphQL mutation response contains errors. */
-  private throwOnGraphqlErrors(result: {
-    data?: { setEndpointFeatures?: { featureControlResponses?: Array<{ code: string; endpointId: string }>; errors?: Array<{ code: string; message: string }> } };
-    errors?: Array<{ message: string }>;
-  }): void {
-    const gqlErrors = result?.errors;
-    const mutationErrors = result?.data?.setEndpointFeatures?.errors;
-    const responses = result?.data?.setEndpointFeatures?.featureControlResponses;
-    if (gqlErrors?.length) {
-      throw new Error(`GraphQL error: ${gqlErrors.map(e => e.message).join("; ")}`);
-    }
-    if (mutationErrors?.length) {
-      throw new Error(`Control error: ${mutationErrors.map(e => `${e.code}: ${e.message}`).join("; ")}`);
-    }
-    if (responses?.length && responses.some(r => r.code !== "SUCCESS")) {
-      const failed = responses.filter(r => r.code !== "SUCCESS");
-      throw new Error(`Control failed: ${failed.map(r => `${r.endpointId}: ${r.code}`).join("; ")}`);
-    }
   }
 
   private graphqlHeaders(): Record<string, string> {
@@ -535,20 +431,17 @@ export class AlexaClient {
    */
   private async fetchSmarthomeV2Endpoints(): Promise<{ data: unknown; status: number }> {
     const config = getConfig(this.domain);
-    const creds = await this.ensureAuth();
     const url = `${config.appApiBase.replace(/\/$/, "")}/api/smarthome/v2/endpoints`;
-    const res = await fetch(url, {
+    const res = await this.authenticatedFetch(url, {
       method: "POST",
       headers: {
-        Cookie: creds.cookies,
-        csrf: creds.csrf,
         "Content-Type": "application/json; charset=utf-8",
         Accept: "application/json; charset=utf-8",
         "Accept-Language": config.locale + "," + config.locale + ";q=1.0",
         "User-Agent": "AppleWebKit PitanguiBridge/2.2.706594.0 (iPhone; iOS)",
       },
       body: JSON.stringify({ endpointContexts: ["GROUP"] }),
-    });
+    }, true);
     const text = await res.text();
     if (process.env.ALEXA_DEBUG) {
       console.error(`[alexa-mcp] POST ${url} → ${res.status} (body length ${text.length})`);
@@ -670,13 +563,31 @@ export class AlexaClient {
     });
   }
 
+  /** Best-effort display name for write results without another discovery request. */
+  cachedApplianceName(id: string): string | undefined {
+    if (!this.inventory || this.inventory.expires <= Date.now()) return undefined;
+    return this.inventory.appliances.find(a => a.entityId === id)?.friendlyName;
+  }
+
   async listAppliances(): Promise<Appliance[]> {
-    const r = await this.fetchSmarthomeV2Endpoints();
-    const rawLayoutKeys = await this.fetchLayouts();
+    if (this.inventory && this.inventory.expires > Date.now()) return this.inventory.appliances;
+    this.discovery ??= this.discoverAppliances().then(appliances => {
+      if (appliances.length && appliances.every(a => a.capabilities?.length)) {
+        this.inventory = { appliances, expires: Date.now() + 30_000 };
+      }
+      return appliances;
+    }).finally(() => { this.discovery = undefined; });
+    return this.discovery;
+  }
+
+  private async discoverAppliances(): Promise<Appliance[]> {
+    const [r, rawLayoutKeys] = await Promise.all([this.fetchSmarthomeV2Endpoints(), this.fetchLayouts()]);
     const layoutIds = rawLayoutKeys
       .filter((id) => id.startsWith("amzn1.") || /^[0-9a-f-]{36}$/i.test(id))
       .map((id) => (id.startsWith("amzn1.") ? id : `amzn1.alexa.endpoint.${id}`));
-    const capabilitiesMap = await this.fetchEndpointCapabilities(layoutIds);
+    const [capabilitiesMap, friendlyNames] = await Promise.all([
+      this.fetchEndpointCapabilities(layoutIds), this.fetchFriendlyNames(layoutIds),
+    ]);
 
     const parseSmarthomeV2Response = (
       data: unknown,
@@ -708,7 +619,6 @@ export class AlexaClient {
           applianceId: ep.deviceAccountId ?? serial,
           friendlyName,
           applianceTypes: deviceType ? [deviceType] : [],
-          isReachable: true,
           deviceOwnerCustomerId: ep.deviceOwnerCustomerId,
           capabilities: caps,
         };
@@ -721,43 +631,36 @@ export class AlexaClient {
 
     if (r.status !== 200) {
       if (layoutIds.length === 0) return [];
-      const friendlyNames = await this.fetchFriendlyNames(layoutIds);
       return layoutIds.map((endpointId) => ({
         entityId: endpointId,
         endpointId,
         applianceId: endpointId,
         friendlyName: friendlyNames.get(endpointId) ?? endpointId,
         applianceTypes: [] as string[],
-        isReachable: true,
         capabilities: capabilitiesMap.get(endpointId),
       }));
     }
 
     let appliances: Appliance[];
     if (useLayoutIds) {
-      const friendlyNames = await this.fetchFriendlyNames(layoutIds);
       appliances = parseSmarthomeV2Response(r.data, layoutIds, friendlyNames, capabilitiesMap);
     } else if (layoutIds.length > 0) {
-      const friendlyNames = await this.fetchFriendlyNames(layoutIds);
       appliances = layoutIds.map((endpointId) => ({
         entityId: endpointId,
         endpointId,
         applianceId: endpointId,
         friendlyName: friendlyNames.get(endpointId) ?? endpointId,
         applianceTypes: [] as string[],
-        isReachable: true,
         capabilities: capabilitiesMap.get(endpointId),
       }));
     } else {
       appliances = parseSmarthomeV2Response(r.data, undefined, undefined, capabilitiesMap);
     }
     const filtered = AlexaClient.filterSmartHomeAppliances(appliances);
-    const deduped = AlexaClient.deduplicateAppliances(filtered);
-    return deduped.map((a) => ({
+    return filtered.map((a) => ({
       endpointId: a.endpointId,
       entityId: a.endpointId ?? a.entityId,
       friendlyName: a.friendlyName,
-      isReachable: a.isReachable,
       capabilities: a.capabilities,
     }));
   }
@@ -783,39 +686,19 @@ export class AlexaClient {
   }
 
   /**
-   * Deduplicate appliances with the same friendly name.
-   * Keeps the endpoint with the most capabilities; breaks ties by keeping the last one
-   * (more recently registered endpoints tend to be at the end of the layout list).
-   */
-  private static deduplicateAppliances(appliances: Appliance[]): Appliance[] {
-    const byName = new Map<string, Appliance>();
-    for (const a of appliances) {
-      const key = a.friendlyName?.toLowerCase().trim() ?? "";
-      if (!key) continue;
-      const existing = byName.get(key);
-      if (!existing) {
-        byName.set(key, a);
-        continue;
-      }
-      const existingScore = (existing.capabilities ?? []).length;
-      const newScore = (a.capabilities ?? []).length;
-      if (newScore >= existingScore) {
-        byName.set(key, a);
-      }
-    }
-    const dedupedSet = new Set(Array.from(byName.values()).map((a) => a.endpointId ?? a.entityId));
-    return appliances.filter((a) => dedupedSet.has(a.endpointId ?? a.entityId));
-  }
-
-  /**
    * Resolve smart home device by friendly name.
    * Matching priority: exact > startsWith > contains. Ambiguous matches throw AmbiguousMatchError.
    * Last resort: unique reverse match (query contains a short device name).
    */
   async resolveApplianceByName(name: string): Promise<Appliance | null> {
     const appliances = await this.listAppliances();
-    const matched = resolveUniqueMatch(appliances, name, (a) => a.friendlyName ?? "");
-    if (matched) return matched;
+    const byId = appliances.find(a => a.entityId === name || a.endpointId === name);
+    if (byId) return byId;
+    const matches = matchByName(appliances, name, a => a.friendlyName);
+    if (matches.status === "ambiguous") {
+      throw new AmbiguousMatchError(name, matches.items.map(a => `${a.friendlyName} (${a.entityId})`));
+    }
+    if (matches.status === "matched") return matches.item;
     const q = name.toLowerCase().trim();
     const reverse = appliances.filter((a) => {
       const fn = a.friendlyName?.toLowerCase().trim() ?? "";
@@ -833,9 +716,7 @@ export class AlexaClient {
 
   /**
    * Resolve smart home devices by pattern (e.g. "kitchen lights").
-   * First tries AND matching (all words must appear in the name, with singular/plural tolerance).
-   * If no results, falls back to OR matching (any word matches) so "kitchen lights" still finds
-   * "Kitchen spot 1" even though "lights" doesn't appear in the name.
+   * Requires all words. Weaker matches are suggestions only.
    */
   async resolveAppliancesByPattern(pattern: string): Promise<Appliance[]> {
     const appliances = await this.listAppliances();
@@ -843,7 +724,7 @@ export class AlexaClient {
     if (words.length === 0) return [];
     const matchWord = (fn: string, w: string): boolean => {
       if (fn.includes(w)) return true;
-      if (w.endsWith("s") && fn.includes(w.slice(0, -1))) return true; // "lights" → "light"
+      if (w.length > 1 && w.endsWith("s") && fn.includes(w.slice(0, -1))) return true; // "lights" → "light"
       if (!w.endsWith("s") && fn.includes(w + "s")) return true; // "light" → "lights"
       return false;
     };
@@ -852,10 +733,9 @@ export class AlexaClient {
       return words.every((w) => matchWord(fn, w));
     });
     if (andMatches.length > 0) return andMatches;
-    return appliances.filter((a) => {
-      const fn = a.friendlyName?.toLowerCase() ?? "";
-      return words.some((w) => matchWord(fn, w));
-    });
+    const candidates = appliances.filter(a => words.some(w => matchWord(a.friendlyName.toLowerCase(), w)));
+    if (candidates.length) throw new AmbiguousMatchError(pattern, candidates.map(a => `${a.friendlyName} (${a.entityId})`));
+    return [];
   }
 
   /**
@@ -867,48 +747,17 @@ export class AlexaClient {
     pattern: string,
     action: "turnOn" | "turnOff",
     options?: { dryRun?: boolean }
-  ): Promise<{
-    controlled: string[];
-    errors: string[];
-    success: boolean;
-    partial: boolean;
-    planned?: ControlTarget[];
-  }> {
-    const appliances = await this.resolveAppliancesByPattern(pattern);
-    const id = (a: Appliance) => a.endpointId ?? a.entityId;
-    const targets = appliances
-      .map((a) => ({
-        endpointId: id(a) ?? "",
-        name: a.friendlyName ?? a.entityId,
-        resolved: true as const,
-      }))
-      .filter((t) => !!t.endpointId);
-    const errors = appliances
-      .filter((a) => !id(a))
-      .map((a) => `${a.friendlyName ?? "?"}: no endpointId/entityId`);
-
-    if (options?.dryRun) {
-      const planned: ControlTarget[] = targets.map((t) => ({
-        name: t.name,
-        endpointId: t.endpointId,
-        resolved: true,
-      }));
-      return {
-        controlled: [],
-        errors,
-        planned,
-        success: planned.length > 0,
-        partial: false,
-      };
+  ): Promise<GroupControlResult> {
+    const room = pattern.trim().replace(/\s+(lights?|lamps?|bulbs?)$/i, "");
+    const groups = await this.listDeviceGroupsWithAppliances();
+    const exact = groups.filter(g => g.name.toLowerCase() === room.toLowerCase());
+    if (exact.length) {
+      if (exact.length > 1) throw new AmbiguousMatchError(room, exact.map(g => g.groupId));
+      return this.controlGroup(exact[0], action, options);
     }
-
-    const results = await Promise.allSettled(targets.map((t) => this.controlAppliance(t.endpointId, action)));
-    const controlled: string[] = [];
-    results.forEach((r, i) => {
-      if (r.status === "fulfilled") controlled.push(targets[i].name);
-      else errors.push(`${targets[i].name}: ${String(r.reason)}`);
-    });
-    return { controlled, errors, ...controlResultFlags(controlled.length, errors.length) };
+    const appliances = await this.resolveAppliancesByPattern(pattern);
+    const targets = appliances.map(a => ({ name: a.friendlyName, endpointId: a.endpointId ?? a.entityId, resolved: true }));
+    return this.controlTargets(targets, action, [], options?.dryRun);
   }
 
   async controlAppliance(
@@ -917,9 +766,9 @@ export class AlexaClient {
     brightness?: number,
     colorTemperatureInKelvin?: number
   ): Promise<void> {
-    const useGraphql = entityId.startsWith("amzn1.alexa.endpoint.");
-    if (useGraphql) {
-      await this.graphqlControl(entityId, action, brightness, colorTemperatureInKelvin);
+    if (entityId.startsWith("amzn1.alexa.endpoint.")) {
+      const [result] = await this.graphqlBatchControl([{ entityId, action, brightness, colorTemperatureInKelvin }]);
+      if (!result.success) throw new Error(result.error);
       return;
     }
     const params: Record<string, unknown> = { action };
@@ -933,7 +782,7 @@ export class AlexaClient {
         throw new Error("colorTemperatureInKelvin required for setColorTemperature");
       params.colorTemperatureInKelvin = colorTemperatureInKelvin;
     }
-    await this.putApp("/api/phoenix/state", {
+    const result = await this.putApp("/api/phoenix/state", {
       controlRequests: [
         {
           entityId,
@@ -941,144 +790,47 @@ export class AlexaClient {
           parameters: params,
         },
       ],
-    });
+    }) as {
+      controlResponses?: { entity?: { entityId?: string }; code?: string }[];
+      errors?: { code?: string; message?: string }[];
+    };
+    if (result.errors?.length) throw new Error(result.errors.map(e => e.message ?? e.code).join(", "));
+    const ack = result.controlResponses?.find(r => r.entity?.entityId === entityId);
+    if (!ack || (ack.code && ack.code !== "SUCCESS")) throw new Error(ack?.code ?? "No acknowledgement for operation");
   }
 
   async setBrightness(entityId: string, brightness: number): Promise<void> {
-    const useGraphql = entityId.startsWith("amzn1.alexa.endpoint.");
-    if (useGraphql) {
-      await this.graphqlControl(entityId, "setBrightness", brightness);
-      return;
-    }
-    await this.putApp("/api/phoenix/state", {
-      controlRequests: [
-        {
-          entityId,
-          entityType: "APPLIANCE",
-          parameters: { action: "setBrightness", brightness },
-        },
-      ],
-    });
+    await this.controlAppliance(entityId, "setBrightness", brightness);
   }
 
   async setColorTemperature(entityId: string, colorTemperatureInKelvin: number): Promise<void> {
-    const useGraphql = entityId.startsWith("amzn1.alexa.endpoint.");
-    if (useGraphql) {
-      await this.graphqlControl(entityId, "setColorTemperature", undefined, colorTemperatureInKelvin);
-      return;
-    }
-    await this.putApp("/api/phoenix/state", {
-      controlRequests: [
-        {
-          entityId,
-          entityType: "APPLIANCE",
-          parameters: { action: "setColorTemperature", colorTemperatureInKelvin },
-        },
-      ],
-    });
+    await this.controlAppliance(entityId, "setColorTemperature", undefined, colorTemperatureInKelvin);
   }
 
-  /**
-   * Batch control multiple appliances with the same action and values.
-   * GraphQL endpoints are sent as a single batched mutation (fast); Phoenix endpoints use
-   * individual Promise.allSettled calls.
-   * Returns a per-device result array: {entityId, success, error?}.
-   */
-  async batchControlAppliances(
-    entityIds: string[],
-    action: "turnOn" | "turnOff" | "setBrightness" | "setColorTemperature",
-    brightness?: number,
-    colorTemperatureInKelvin?: number
-  ): Promise<Array<{ entityId: string; success: boolean; error?: string }>> {
-    if (entityIds.length === 0) return [];
-
-    const resultMap = new Map<string, { success: boolean; error?: string }>();
-    for (const id of entityIds) resultMap.set(id, { success: true });
-
-    // Separate GraphQL and Phoenix endpoints
-    const graphqlIds = entityIds.filter(id => id.startsWith("amzn1.alexa.endpoint."));
-    const phoenixIds = entityIds.filter(id => !id.startsWith("amzn1.alexa.endpoint."));
-
-    if (graphqlIds.length > 0) {
-      const graphqlRequests = graphqlIds.map(endpointId => ({ endpointId, action, brightness, colorTemperatureInKelvin }));
-      try {
-        const responses = await this.graphqlBatchControl(graphqlRequests);
-        for (const r of responses) {
-          if (r.code !== "SUCCESS") {
-            resultMap.set(r.endpointId, { success: false, error: r.code });
-          }
-        }
-      } catch (e) {
-        for (const id of graphqlIds) resultMap.set(id, { success: false, error: String(e) });
-      }
-    }
-
-    if (phoenixIds.length > 0) {
-      const phoenixResults = await Promise.allSettled(
-        phoenixIds.map(entityId => this.controlAppliance(entityId, action, brightness, colorTemperatureInKelvin))
-      );
-      phoenixIds.forEach((id, i) => {
-        const r = phoenixResults[i];
-        if (r.status === "rejected") resultMap.set(id, { success: false, error: String(r.reason) });
-      });
-    }
-
-    return entityIds.map(id => ({ entityId: id, ...resultMap.get(id)! }));
+  async batchControlAppliances(entityIds: string[], action: ControlAction, brightness?: number, colorTemperatureInKelvin?: number) {
+    return this.batchControlAppliancesCustom(entityIds.map(entityId => ({ entityId, action, brightness, colorTemperatureInKelvin })));
   }
 
-  /**
-   * Batch control multiple appliances with different actions/values.
-   * Maximum flexibility — each device can have different settings.
-   * Returns a per-device result array: {entityId, success, error?}.
-   */
-  async batchControlAppliancesCustom(
-    requests: Array<{
-      entityId: string;
-      action: "turnOn" | "turnOff" | "setBrightness" | "setColorTemperature";
-      brightness?: number;
-      colorTemperatureInKelvin?: number;
-    }>
-  ): Promise<Array<{ entityId: string; success: boolean; error?: string }>> {
-    if (requests.length === 0) return [];
-
-    const resultMap = new Map<string, { success: boolean; error?: string }>();
-    for (const req of requests) resultMap.set(req.entityId, { success: true });
-
-    const graphqlReqs = requests.filter(req => req.entityId.startsWith("amzn1.alexa.endpoint."));
-    const phoenixReqs = requests.filter(req => !req.entityId.startsWith("amzn1.alexa.endpoint."));
-
-    if (graphqlReqs.length > 0) {
-      const graphqlRequests = graphqlReqs.map(({ entityId, action, brightness, colorTemperatureInKelvin }) => ({
-        endpointId: entityId,
-        action,
-        brightness,
-        colorTemperatureInKelvin,
-      }));
-      try {
-        const responses = await this.graphqlBatchControl(graphqlRequests);
-        for (const r of responses) {
-          if (r.code !== "SUCCESS") {
-            resultMap.set(r.endpointId, { success: false, error: r.code });
-          }
-        }
-      } catch (e) {
-        for (const req of graphqlReqs) resultMap.set(req.entityId, { success: false, error: String(e) });
+  /** Preserve request order, including multiple operations on one endpoint. */
+  async batchControlAppliancesCustom(requests: ControlRequest[]): Promise<ControlResult[]> {
+    const graphql = requests.filter(r => r.entityId.startsWith("amzn1.alexa.endpoint."));
+    const batch = graphql.length ? this.graphqlBatchControl(graphql).catch(error =>
+      graphql.map(({ entityId }) => ({ entityId, success: false, error: String(error) }))
+    ) : [];
+    let index = 0;
+    return Promise.all(requests.map(async request => {
+      const { entityId, action, brightness, colorTemperatureInKelvin } = request;
+      if (entityId.startsWith("amzn1.alexa.endpoint.")) {
+        const j = index++;
+        return (await batch)[j];
       }
-    }
-
-    if (phoenixReqs.length > 0) {
-      const phoenixResults = await Promise.allSettled(
-        phoenixReqs.map(({ entityId, action, brightness, colorTemperatureInKelvin }) =>
-          this.controlAppliance(entityId, action, brightness, colorTemperatureInKelvin)
-        )
-      );
-      phoenixReqs.forEach((req, i) => {
-        const r = phoenixResults[i];
-        if (r.status === "rejected") resultMap.set(req.entityId, { success: false, error: String(r.reason) });
-      });
-    }
-
-    return requests.map(req => ({ entityId: req.entityId, ...resultMap.get(req.entityId)! }));
+      try {
+        await this.controlAppliance(entityId, action, brightness, colorTemperatureInKelvin);
+        return { entityId, success: true };
+      } catch (error) {
+        return { entityId, success: false, error: String(error) };
+      }
+    }));
   }
 
   /** Get full automation (includes sequence) from app API. Used for run. */
@@ -1113,6 +865,10 @@ export class AlexaClient {
     const groups = await this.listDeviceGroupsWithAppliances();
     const group = resolveUniqueMatch(groups, groupName, (g) => g.name);
     if (!group) return null;
+    return this.groupMembers(group);
+  }
+
+  private async groupMembers(group: DeviceGroupWithAppliances): Promise<GroupMembersResult> {
     const appliances = await this.listAppliances();
     const uuidToAppliance = new Map<string, Appliance>();
     for (const a of appliances) {
@@ -1125,7 +881,7 @@ export class AlexaClient {
     const members: Appliance[] = [];
     const unresolved: string[] = [];
     for (const chrId of group.chrEntityIds) {
-      const app = uuidToAppliance.get(chrId.toLowerCase());
+      const app = uuidToAppliance.get(chrId.replace("amzn1.alexa.endpoint.", "").toLowerCase());
       if (app) {
         members.push(app);
       } else {
@@ -1175,7 +931,7 @@ export class AlexaClient {
   /**
    * Control appliances in a room/space group by name (e.g. "Kitchen").
    * Uses chrEntityIds from phoenix group → amzn1.alexa.endpoint.{id} for GraphQL.
-   * lightsOnly (default true) filters to devices with light/lamp/bulb in friendlyName when available.
+   * lightsOnly (default true) uses lighting capabilities and friendly names.
    * Unresolved/stale endpoint IDs are skipped by default (reported in `unresolved`);
    * pass includeUnresolved to attempt control on raw IDs.
    */
@@ -1189,36 +945,27 @@ export class AlexaClient {
     if (!group) {
       throw new Error(`Group not found: "${groupName}". Use list_device_groups to see groups.`);
     }
-    const appliances = await this.listAppliances();
-    const uuidToAppliance = new Map<string, Appliance>();
-    for (const a of appliances) {
-      const eid = a.endpointId ?? a.entityId;
-      if (eid) {
-        const uuid = eid.startsWith("amzn1.alexa.endpoint.") ? eid.replace("amzn1.alexa.endpoint.", "") : eid;
-        uuidToAppliance.set(uuid.toLowerCase(), a);
-      }
-    }
-    const lightsOnly = options?.lightsOnly ?? true;
-    const includeUnresolved = options?.includeUnresolved ?? false;
-    const lightRe = /light|lamp|bulb/i;
-    const targets: ControlTarget[] = [];
-    const unresolved: string[] = [];
-    for (const chrId of group.chrEntityIds) {
-      const app = uuidToAppliance.get(chrId.toLowerCase());
-      const endpointId = chrId.includes(".") ? chrId : `amzn1.alexa.endpoint.${chrId}`;
-      if (!app) {
-        unresolved.push(endpointId);
-        if (includeUnresolved) {
-          targets.push({ endpointId, name: endpointId, resolved: false });
-        }
-        continue;
-      }
-      const name = app.friendlyName ?? chrId;
-      if (lightsOnly && !lightRe.test(name)) continue;
-      targets.push({ endpointId, name, resolved: true });
-    }
+    return this.controlGroup(group, action, options);
+  }
 
-    if (options?.dryRun) {
+  private async controlGroup(group: DeviceGroupWithAppliances, action: "turnOn" | "turnOff",
+    options?: { lightsOnly?: boolean; includeUnresolved?: boolean; dryRun?: boolean }) {
+    const { members, unresolved } = await this.groupMembers(group);
+    const targets = members.filter(a => options?.lightsOnly === false || AlexaClient.isLight(a))
+      .map(a => ({ endpointId: a.endpointId ?? a.entityId, name: a.friendlyName, resolved: true }));
+    if (options?.includeUnresolved) {
+      targets.push(...unresolved.map(endpointId => ({ endpointId, name: endpointId, resolved: false })));
+    }
+    return this.controlTargets(targets, action, unresolved, options?.dryRun);
+  }
+
+  static isLight(appliance: Appliance): boolean {
+    return appliance.capabilities?.some(c => /^(brightness|colorTemperature|color)$/i.test(c)) === true
+      || /light|lamp|bulb/i.test(appliance.friendlyName);
+  }
+
+  private async controlTargets(targets: ControlTarget[], action: "turnOn" | "turnOff", unresolved: string[], dryRun?: boolean): Promise<GroupControlResult> {
+    if (dryRun) {
       return {
         controlled: [],
         errors: [],
@@ -1229,14 +976,12 @@ export class AlexaClient {
       };
     }
 
-    const results = await Promise.allSettled(
-      targets.map((t) => this.controlAppliance(t.endpointId, action))
-    );
+    const results = await this.batchControlAppliances(targets.map(t => t.endpointId), action);
     const controlled: string[] = [];
     const errors: string[] = [];
     results.forEach((r, i) => {
-      if (r.status === "fulfilled") controlled.push(targets[i].name);
-      else errors.push(`${targets[i].name}: ${String(r.reason)}`);
+      if (r.success) controlled.push(targets[i].name);
+      else errors.push(`${targets[i].name}: ${r.error}`);
     });
     return {
       controlled,
@@ -1382,44 +1127,51 @@ export class AlexaClient {
    * Returns power state, reachability, brightness (0–100), and color temperature (Kelvin) when available.
    * Works for any endpoint type (lights, plugs, switches, etc.).
    */
-  async getEndpointState(endpointId: string): Promise<{ brightness?: number; colorTemperatureInKelvin?: number; powerState?: string; isReachable?: boolean }> {
+  async getEndpointState(endpointId: string): Promise<EndpointState> {
     try {
-      const result = (await this.postGraphql({
-        operationName: "EndpointFeaturesQuery",
-        variables: { endpointId },
-        query: AlexaClient.ENDPOINT_FEATURES_QUERY,
-      })) as {
-        data?: {
-          endpoint?: {
-            features?: Array<{
-              name?: string;
-              properties?: Array<{
-                brightnessStateValue?: number;
-                colorTemperatureInKelvinStateValue?: number;
-                powerStateValue?: string;
-                reachabilityStatusValue?: string;
-              }>;
-            }>;
-          };
-        };
-      };
-      const features = result?.data?.endpoint?.features ?? [];
-      let brightness: number | undefined;
-      let colorTemperatureInKelvin: number | undefined;
-      let powerState: string | undefined;
-      let reachable: boolean | undefined;
-      for (const f of features) {
-        for (const p of f.properties ?? []) {
-          if (p.brightnessStateValue !== undefined) brightness = p.brightnessStateValue;
-          if (p.colorTemperatureInKelvinStateValue !== undefined) colorTemperatureInKelvin = p.colorTemperatureInKelvinStateValue;
-          if (p.powerStateValue !== undefined) powerState = p.powerStateValue;
-          if (p.reachabilityStatusValue !== undefined) reachable = p.reachabilityStatusValue === "REACHABLE";
-        }
-      }
-      return { brightness, colorTemperatureInKelvin, powerState, isReachable: reachable };
+      const result = await this.postGraphql(AlexaClient.stateQuery(endpointId)) as StateResponse;
+      if (result?.data?.endpoint?.id === endpointId) return AlexaClient.parseState(result);
     } catch {
-      return {};
+      // A failed read must not imply the appliance is reachable or powered off.
     }
+    return { status: "unknown" };
+  }
+
+  private static stateQuery(endpointId: string) {
+    return { operationName: "EndpointFeaturesQuery", variables: { endpointId }, query: AlexaClient.ENDPOINT_FEATURES_QUERY };
+  }
+
+  private static parseState(result: StateResponse): EndpointState {
+    const state: EndpointState = { status: "unknown" };
+    if (result.errors?.length) return state;
+    for (const feature of result.data?.endpoint?.features ?? []) {
+      for (const p of feature.properties ?? []) {
+        if (typeof p.brightnessStateValue === "number") state.brightness = p.brightnessStateValue;
+        if (typeof p.colorTemperatureInKelvinStateValue === "number") state.colorTemperatureInKelvin = p.colorTemperatureInKelvinStateValue;
+        if (typeof p.powerStateValue === "string") state.powerState = p.powerStateValue;
+        if (p.reachabilityStatusValue === "REACHABLE") state.isReachable = true;
+        if (p.reachabilityStatusValue === "UNREACHABLE") state.isReachable = false;
+      }
+    }
+    if (Object.keys(state).length > 1) state.status = "observed";
+    return state;
+  }
+
+  /** Read the current states of room members in a single GraphQL batch. */
+  async getGroupStatus(groupName: string, lightsOnly = false) {
+    const group = await this.listGroupMembers(groupName);
+    if (!group) throw new Error(`Group not found: "${groupName}"`);
+    const members = group.members.filter(a => !lightsOnly || AlexaClient.isLight(a));
+    const queries = members.filter(a => a.endpointId).map(a => AlexaClient.stateQuery(a.endpointId!));
+    const states = new Map<string, EndpointState>();
+    const responses = await this.postGraphqlBatch(queries).catch(() => []);
+    for (const response of responses as StateResponse[]) {
+      const id = response?.data?.endpoint?.id;
+      if (id) states.set(id, AlexaClient.parseState(response));
+    }
+    return { group: group.group, unresolved: group.unresolved, members: members.map(a => ({
+      name: a.friendlyName, endpointId: a.endpointId ?? a.entityId, ...(states.get(a.endpointId ?? a.entityId) ?? { status: "unknown" }),
+    })) };
   }
 
   /** Get volume for a device (0–100). */

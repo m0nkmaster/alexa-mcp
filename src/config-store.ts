@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AlexaMcpConfig, Domain } from "./config.js";
@@ -29,14 +29,16 @@ export function loadConfig(): AlexaMcpConfig | null {
 }
 
 export function saveConfig(config: AlexaMcpConfig): void {
-  if (!existsSync(CONFIG_DIR)) mkdirSync(CONFIG_DIR, { recursive: true });
+  if (!existsSync(CONFIG_DIR)) mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  if (existsSync(CONFIG_PATH)) chmodSync(CONFIG_PATH, 0o600);
   writeFileSync(
     CONFIG_PATH,
     JSON.stringify(
       { refreshToken: config.refreshToken, domain: config.domain },
       null,
       2
-    )
+    ),
+    { mode: 0o600 }
   );
 }
 

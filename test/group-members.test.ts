@@ -166,7 +166,7 @@ describe("controlAppliancesByGroup skips unresolved by default", () => {
       ])
     );
     // GraphQL control for the one resolved light
-    vi.mocked(fetch).mockResolvedValueOnce(mockRes({ data: { setEndpointFeatures: { code: "SUCCESS" } } }));
+    vi.mocked(fetch).mockResolvedValueOnce(mockRes({ data: { setEndpointFeatures: { featureControlResponses: [{ endpointId, featureOperationName: "turnOff", code: "SUCCESS" }] } } }));
 
     const result = await client.controlAppliancesByGroup("Kitchen", "turnOff");
     expect(result.controlled).toEqual(["Kitchen light"]);

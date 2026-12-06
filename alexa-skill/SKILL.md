@@ -43,7 +43,7 @@ Add to MCP config, then restart client:
   "mcpServers": {
     "alexa": {
       "command": "npx",
-      "args": ["alexa-mcp"],
+      "args": ["alexa-mcp", "serve"],
       "env": {
         "ALEXA_REFRESH_TOKEN": "Atnr|...",  // Optional - uses ~/.alexa-mcp/config.json if omitted
         "ALEXA_DOMAIN": "amazon.com"        // Optional - defaults to amazon.co.uk
@@ -103,9 +103,11 @@ If `configured: false` or `valid: false`, re-authenticate.
 
 **Devices:** `alexa_list_devices` → Returns `{ accountName, serialNumber, deviceType, online }`
 
-**Appliances:** `alexa_list_appliances` → Returns `{ endpointId, friendlyName, applianceTypes, isReachable }`
+**Appliances:** `alexa_list_appliances` → Returns `{ endpointId, friendlyName, capabilities }`
 
 **Groups:** `alexa_list_device_groups` → Returns `{ name, groupId, applianceCount }`
+
+**Room state:** `alexa_group_status` with `{ "groupName": "Kitchen", "lightsOnly": true }` returns observed states, unknown readings, and unresolved members.
 
 **Audio Groups:** `alexa_list_audio_groups` → Returns `{ id, name, members[] }`
 

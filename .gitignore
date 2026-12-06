@@ -7,6 +7,7 @@ dist/
 coverage/
 .nyc_output/
 alexa-token.json
-alexa-token.json
+*.har
+docs/api-sniffing/
 docs/_har_extract/
 docs/play_stop_findings.txt

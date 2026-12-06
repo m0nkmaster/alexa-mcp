@@ -1,0 +1,10 @@
+{
+  "data": {
+    "setEndpointFeatures": {
+      "featureControlResponses": [
+        { "endpointId": "amzn1.alexa.endpoint.fixture", "featureOperationName": "turnOff", "code": "SUCCESS" }
+      ],
+      "errors": []
+    }
+  }
+}

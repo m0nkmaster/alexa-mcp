@@ -15,7 +15,7 @@
 ✅ `run --name / --partial` CLI + `name`/`partial` params on `alexa_run_routine` MCP tool
 ✅ `appliances --type <light|switch|plug|sensor|camera>` filter in CLI and `alexa_list_appliances`
 ✅ Name matching: exact → startsWith → contains, with ambiguous-match suggestions
-✅ `resolveAppliancesByPattern` fuzzy fallback: OR-match if all-word AND-match returns 0 results
+✅ `resolveAppliancesByPattern` requires all words and returns weaker matches as suggestions
 ✅ Partial failures: `success`/`partial` flags + CLI exit code `2` for group/pattern/batch
 ✅ `--dry-run` on `switch-group`, `switch-room`, `batch-control`
 ✅ `announce` clarified as all-device broadcast; `speak --text` / `--device` flag form supported
