@@ -408,7 +408,7 @@ program
 program
   .command("switch-room <pattern> <state>")
   .description(
-    "Turn on/off smart home devices matching a pattern (e.g. 'kitchen lights'). Tries all-word match first; falls back to any-word. Returns JSON {action, pattern, controlled, errors, success, partial}."
+    "Turn on/off smart home devices matching a pattern (e.g. 'kitchen lights'). Uses exact room membership for lights or requires all pattern words. Returns JSON {action, pattern, controlled, errors, success, partial}."
   )
   .option("--dry-run", "Show planned targets (name + endpointId) without controlling", false)
   .option("--json", "Output as JSON (default for this command)")
@@ -423,10 +423,11 @@ program
     const action = s === "on" ? "turnOn" : "turnOff";
     const result = await client.controlAppliancesByPattern(pattern, action, {
       dryRun: opts.dryRun,
-    });
+    }).catch(e => handleMatchError(e, json));
     const payload = {
       action,
       pattern,
+      unresolved: result.unresolved,
       dryRun: Boolean(opts.dryRun),
       controlled: result.controlled,
       errors: result.errors,
@@ -573,7 +574,7 @@ program
     const state = eid ? await client.getEndpointState(eid) : {};
     console.log(
       JSON.stringify(
-        { friendlyName: app.friendlyName, endpointId: eid, isReachable: app.isReachable, ...state },
+        { friendlyName: app.friendlyName, endpointId: eid, ...state },
         null,
         2
       )
@@ -980,4 +981,8 @@ mediaCmd.action(async (command: string, opts: { device: string; json?: boolean }
   );
 });
 
-program.parse();
+program.command("serve").description("Start the MCP server over stdio").action(async () => {
+  await import("./index.js");
+});
+
+await program.parseAsync();

@@ -168,7 +168,7 @@ export function registerAlexaTools(
           const caps = (a.capabilities ?? []).join(" ").toLowerCase();
           const name = (a.friendlyName ?? "").toLowerCase();
           switch (t) {
-            case "light": return caps.includes("brightness") || caps.includes("colortemperature") || /light|lamp|bulb/.test(name);
+            case "light": return AlexaClient.isLight(a);
             case "switch": return caps.includes("power") && !caps.includes("brightness");
             case "plug": return /plug/.test(name);
             case "sensor": return /sensor|motion|contact|temperature/.test(caps);
@@ -209,12 +209,12 @@ export function registerAlexaTools(
         };
       }
       const eid = app.endpointId ?? app.entityId;
-      const state = eid ? await client.getEndpointState(eid) : {};
+      const state = await client.getEndpointState(eid);
       return {
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({ friendlyName: app.friendlyName, endpointId: eid, isReachable: app.isReachable, ...state }, null, 2),
+            text: JSON.stringify({ friendlyName: app.friendlyName, endpointId: eid, ...state }, null, 2),
           },
         ],
       };
@@ -259,6 +259,48 @@ export function registerAlexaTools(
     }
   );
 
+  async function controlGroup(groupName: string, state: "on" | "off", lightsOnly: boolean, dryRun: boolean) {
+    const client = await clientFactory();
+    const action = state === "on" ? "turnOn" : "turnOff";
+    try {
+      const result = await client.controlAppliancesByGroup(groupName, action, {
+        lightsOnly, dryRun,
+      });
+      if (dryRun) return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+      const { controlled, errors, unresolved, success, partial } = result;
+      if (controlled.length === 0 && errors.length === 0) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify({
+                error: `No lights controlled in group "${groupName}". Try list_device_groups to see groups.`,
+                unresolved,
+                success: false,
+                partial: false,
+              }),
+            },
+          ],
+          isError: true,
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ action, group: groupName, controlled, errors, unresolved, success, partial }),
+          },
+        ],
+        isError: !success && !partial,
+      };
+    } catch (e) {
+      return {
+        content: [{ type: "text" as const, text: String(e) }],
+        isError: true,
+      };
+    }
+  }
+
   server.registerTool(
     "alexa_control_by_group",
     {
@@ -269,54 +311,16 @@ export function registerAlexaTools(
         groupName: z
           .string()
           .describe("Room group name from list_device_groups (e.g. 'Kitchen', 'Living room')"),
+        dryRun: z.boolean().default(false).describe("Return planned targets without sending commands"),
         state: z.enum(["on", "off"]),
         lightsOnly: z
           .boolean()
           .optional()
           .default(true)
-          .describe("If true (default), only control devices with light/lamp/bulb in name"),
+          .describe("If true (default), only control devices with lighting capabilities or a light/lamp/bulb name"),
       }),
     },
-    async ({ groupName, state, lightsOnly }) => {
-      const client = await clientFactory();
-      const action = state === "on" ? "turnOn" : "turnOff";
-      try {
-        const result = await client.controlAppliancesByGroup(groupName, action, {
-          lightsOnly,
-        });
-        const { controlled, errors, unresolved, success, partial } = result;
-        if (controlled.length === 0 && errors.length === 0) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: JSON.stringify({
-                  error: `No lights controlled in group "${groupName}". Try list_device_groups to see groups.`,
-                  unresolved,
-                  success: false,
-                  partial: false,
-                }),
-              },
-            ],
-            isError: true,
-          };
-        }
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({ action, group: groupName, controlled, errors, unresolved, success, partial }),
-            },
-          ],
-          isError: !success && !partial,
-        };
-      } catch (e) {
-        return {
-          content: [{ type: "text" as const, text: String(e) }],
-          isError: true,
-        };
-      }
-    }
+    ({ groupName, state, lightsOnly, dryRun }) => controlGroup(groupName, state, lightsOnly, dryRun)
   );
 
   server.registerTool(
@@ -329,13 +333,22 @@ export function registerAlexaTools(
         pattern: z
           .string()
           .describe("Pattern to match (e.g. 'kitchen lights', 'living room'). All words must appear in device name."),
+        dryRun: z.boolean().default(false).describe("Return planned targets without sending commands"),
         state: z.enum(["on", "off"]),
       }),
     },
-    async ({ pattern, state }) => {
+    async ({ pattern, state, dryRun }) => {
       const client = await clientFactory();
       const action = state === "on" ? "turnOn" : "turnOff";
-      const result = await client.controlAppliancesByPattern(pattern, action);
+      let result;
+      try {
+        result = await client.controlAppliancesByPattern(pattern, action, { dryRun });
+      } catch (error) {
+        const ambiguous = matchErrorContent(error);
+        if (ambiguous) return ambiguous;
+        throw error;
+      }
+      if (dryRun) return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       const { controlled, errors, success, partial } = result;
       if (controlled.length === 0 && errors.length === 0) {
         return {
@@ -356,7 +369,7 @@ export function registerAlexaTools(
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({ action, pattern, controlled, errors, success, partial }),
+            text: JSON.stringify({ action, pattern, controlled, errors, unresolved: result.unresolved, success, partial }),
           },
         ],
         isError: !success && !partial,
@@ -444,6 +457,16 @@ export function registerAlexaTools(
     }
   );
 
+  server.registerTool("alexa_group_status", {
+    title: "Read Room Device States",
+    description: "Read live state for all resolved room members. Missing readings are marked unknown. Set lightsOnly for lighting.",
+    inputSchema: z.object({ groupName: z.string(), lightsOnly: z.boolean().default(false) }),
+  }, async ({ groupName, lightsOnly }) => {
+    const client = await clientFactory();
+    const result = await client.getGroupStatus(groupName, lightsOnly);
+    return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+  });
+
   server.registerTool(
     "alexa_group_members",
     {
@@ -491,9 +514,10 @@ export function registerAlexaTools(
     {
       title: "Control Room Group (Lights)",
       description:
-        "Turn on/off all lights in a room/space group (e.g. Kitchen, Living room). Uses group membership from the Alexa app. By default only controls devices with 'light', 'lamp', or 'bulb' in the name.",
+        "Turn on/off all lights in a room/space group (e.g. Kitchen, Living room). Uses group membership from the Alexa app. By default uses lighting capabilities and light/lamp/bulb names.",
       inputSchema: z.object({
         group: z.string().describe("Group/room name (e.g. 'Kitchen', 'Living room')"),
+        dryRun: z.boolean().default(false).describe("Return planned targets without sending commands"),
         state: z.enum(["on", "off"]),
         lightsOnly: z
           .boolean()
@@ -502,44 +526,7 @@ export function registerAlexaTools(
           .describe("If true, only control lights (default). If false, control all appliances in the group."),
       }),
     },
-    async ({ group, state, lightsOnly }) => {
-      const client = await clientFactory();
-      const action = state === "on" ? "turnOn" : "turnOff";
-      try {
-        const result = await client.controlAppliancesByGroup(group, action, { lightsOnly });
-        const { controlled, errors, unresolved, success, partial } = result;
-        if (controlled.length === 0 && errors.length === 0) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: JSON.stringify({
-                  error: `No lights found in group "${group}". Use list_device_groups and list_appliances to inspect.`,
-                  unresolved,
-                  success: false,
-                  partial: false,
-                }),
-              },
-            ],
-            isError: true,
-          };
-        }
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({ action, group, controlled, errors, unresolved, success, partial }),
-            },
-          ],
-          isError: !success && !partial,
-        };
-      } catch (e) {
-        return {
-          content: [{ type: "text" as const, text: String(e) }],
-          isError: true,
-        };
-      }
-    }
+    ({ group, state, lightsOnly, dryRun }) => controlGroup(group, state, lightsOnly, dryRun)
   );
 
   server.registerTool(
@@ -914,22 +901,19 @@ export function registerAlexaTools(
           isError: true,
         };
       }
-      const [results, appliances] = await Promise.all([
-        client.batchControlAppliances(entityIds, action, brightness, colorTemperatureInKelvin),
-        client.listAppliances(),
-      ]);
-      const nameMap = new Map(appliances.map((a) => [a.entityId, a.friendlyName]));
+      const results = await client.batchControlAppliances(entityIds, action, brightness, colorTemperatureInKelvin);
       const output = Object.fromEntries(
         results.map((r) => [
           r.entityId,
           {
-            friendlyName: nameMap.get(r.entityId) ?? r.entityId,
+            friendlyName: client.cachedApplianceName(r.entityId) ?? r.entityId,
             success: r.success,
             ...(r.error ? { error: r.error } : {}),
           },
         ])
       );
       return {
+        isError: !results.some(r => r.success),
         content: [{ type: "text" as const, text: JSON.stringify(output, null, 2) }],
       };
     }
@@ -966,9 +950,10 @@ export function registerAlexaTools(
           };
         }
       }
-      await client.batchControlAppliancesCustom(requests);
+      const results = await client.batchControlAppliancesCustom(requests);
       return {
-        content: [{ type: "text" as const, text: `Batch done: ${requests.length} custom operations` }],
+        isError: !results.some(r => r.success),
+        content: [{ type: "text" as const, text: JSON.stringify(results.map((r, i) => ({ ...r, action: requests[i].action }))) }],
       };
     }
   );

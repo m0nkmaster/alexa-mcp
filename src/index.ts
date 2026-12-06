@@ -19,7 +19,10 @@ const server = new McpServer({
 let clientPromise: ReturnType<typeof createClient> | null = null;
 
 registerAlexaTools(server, async () => {
-  if (!clientPromise) clientPromise = createClient();
+  clientPromise ??= createClient().catch((error) => {
+    clientPromise = null;
+    throw error;
+  });
   return clientPromise;
 });
 

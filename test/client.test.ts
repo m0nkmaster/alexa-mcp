@@ -129,7 +129,10 @@ describe("AlexaClient", () => {
       }])
     );
 
-    const appliances = await client.listAppliances();
+    const [appliances, concurrent] = await Promise.all([client.listAppliances(), client.listAppliances()]);
+    expect(concurrent).toEqual(appliances);
+    expect(await client.resolveApplianceByName("Lounge lamp")).toEqual(appliances[0]);
+    expect(fetch).toHaveBeenCalledTimes(4);
 
     expect(appliances).toHaveLength(1);
     expect(appliances[0].friendlyName).toBe("Lounge lamp");
